@@ -1,0 +1,69 @@
+name: Import verified Windows installer from existing public portal
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-verified-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: verified-windows-import
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'eliote-geeks/fatherpaul-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      RELEASE_TAG: v2.0.0-ci.30
+      VERSION: 2.0.0-ci.30
+      INSTALLER_SHA256: 424ed8bcbbb7a24629ada563f83025fe71469b443879812e396c10180db6254b
+      BLOCKMAP_SHA256: 19b06d4042886f362d990a1934b91d9e3d33cb19b86ef88226ae2f5dffa4a130
+      INSTALLER_SIZE: "1300455587"
+      BLOCKMAP_SIZE: "1350579"
+    steps:
+      - name: Retrieve existing publicly downloadable files and verify private release fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/fp-verified"
+          mkdir -p "$dir"
+          cd "$dir"
+          name="Father-Paul-$VERSION-Windows-x64-Installation.exe"
+          base="https://fatherpaulai.com/updates/windows"
+          curl --fail --silent --show-error --proto '=https' --connect-timeout 15 --max-time 900 --max-filesize "$INSTALLER_SIZE" "$base/$name" -o "$name"
+          curl --fail --silent --show-error --proto '=https' --connect-timeout 15 --max-time 90 --max-filesize "$BLOCKMAP_SIZE" "$base/$name.blockmap" -o "$name.blockmap"
+          test "$(stat -c%s "$name")" = "$INSTALLER_SIZE"
+          test "$(stat -c%s "$name.blockmap")" = "$BLOCKMAP_SIZE"
+          printf '%s  %s\n%s  %s\n' "$INSTALLER_SHA256" "$name" "$BLOCKMAP_SHA256" "$name.blockmap" > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          python3 - <<'PY'
+          import os, json, hashlib, base64
+          from pathlib import Path
+          version=os.environ["VERSION"]
+          name=Path("Father-Paul-"+version+"-Windows-x64-Installation.exe")
+          with name.open("rb") as f:
+              sha512=base64.b64encode(hashlib.file_digest(f,"sha512").digest()).decode()
+          manifest={"version":version,"tag":os.environ["RELEASE_TAG"],"sha256":os.environ["INSTALLER_SHA256"],"blockmapSha256":os.environ["BLOCKMAP_SHA256"],"sha512":sha512,"size":name.stat().st_size,"releaseDate":"2026-12-06T20:22:03Z","releaseNotes":""}
+          Path("windows-release.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          PY
+      - name: Publish using repository-scoped GitHub Actions token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fp-verified"
+          name="Father-Paul-$VERSION-Windows-x64-Installation.exe"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists. Refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target main --draft --title "Father Paul $VERSION" --notes "Father Paul AI Windows x64. Site officiel : https://fatherpaulai.com/" "$name" "$name.blockmap" SHA256SUMS.txt windows-release.json
+          mkdir -p "$RUNNER_TEMP/fp-verify"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --pattern "$name.blockmap" --pattern SHA256SUMS.txt --pattern windows-release.json --dir "$RUNNER_TEMP/fp-verify"
+          cmp SHA256SUMS.txt "$RUNNER_TEMP/fp-verify/SHA256SUMS.txt"
+          cmp windows-release.json "$RUNNER_TEMP/fp-verify/windows-release.json"
+          (cd "$RUNNER_TEMP/fp-verify" && sha256sum --check --strict SHA256SUMS.txt)
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
