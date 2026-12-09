@@ -1,0 +1,87 @@
+name: Publish verified Father Paul 2.0.1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-serverless-v2.0.1.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: verified-windows-import
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'eliote-geeks/fatherpaul-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: v2.0.1
+      VERSION: 2.0.1
+      INSTALLER_SHA256: 0e6c0d5771275b04847fcb40d827b2ee0ce063bdb81b673e4a6e655105f018a4
+      BLOCKMAP_SHA256: c87a24b438823a323565860af1d03c2f62205b74d2daca1b551c0ad3d6c238c3
+      MANIFEST_SHA256: bcba0be9233339d59f7d25793f81f20500f0510da5da8b192dba428dbb66ecec
+      SUMS_SHA256: 6bbe7dc55d5e3b4d5beba99818e8bf248ce0c6c1d287cf597baf22cc596eee65
+    steps:
+      - name: Fetch only intended public assets via temporary relay
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/fp-verified"
+          mkdir -p "$dir"
+          cd "$dir"
+          base="https://fatherpaul-release-relay.pauleliote97.workers.dev"
+          ready=false
+          for i in {1..60}; do
+            if [[ "$(curl -fsS --max-time 10 -A 'FatherPaul-Staging-CI/1.0 (+https://fatherpaulai.com)' "$base/ready" 2>/dev/null || true)" == "$TAG" ]]; then ready=true; break; fi
+            sleep 5
+          done
+          test "$ready" = true
+          name="Father-Paul-$VERSION-Windows-x64-Installation.exe"
+          fetch_asset() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 900 --max-filesize "$2" -A 'FatherPaul-Staging-CI/1.0 (+https://fatherpaulai.com)' "$base/$1" -o "$1"
+            test "$(stat -c%s "$1")" = "$2"
+            printf '%s  %s\n' "$3" "$1" | sha256sum --check --strict
+          }
+          fetch_asset windows-release.json 521 "$MANIFEST_SHA256"
+          fetch_asset SHA256SUMS.txt 237 "$SUMS_SHA256"
+          fetch_asset "$name.blockmap" 1350604 "$BLOCKMAP_SHA256"
+          fetch_asset "$name" 1300456143 "$INSTALLER_SHA256"
+          python3 - <<'PY'
+          import os,json,hashlib,base64
+          from pathlib import Path
+          m=json.loads(Path("windows-release.json").read_text())
+          p=Path("Father-Paul-2.0.1-Windows-x64-Installation.exe")
+          with p.open("rb") as f:
+              sha512=base64.b64encode(hashlib.file_digest(f,"sha512").digest()).decode()
+          assert m["tag"]=="v2.0.1" and m["version"]=="2.0.1"
+          assert m["sha256"]==os.environ["INSTALLER_SHA256"] and m["blockmapSha256"]==os.environ["BLOCKMAP_SHA256"]
+          assert m["sha512"]==sha512 and m["size"]==p.stat().st_size
+          assert m["publicKeySha256"]=="9809a0aedbfa208733825871d94f94a2d02f92f63a756b175843ce8e46e82dee"
+          assert m["revision"]=="2600c7900161880184ff6de9220d44db1785c835"
+          print("All four private asset digests and production build identity verified.")
+          PY
+      - name: Publish or resume a verified draft using only local repository token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/fp-verified"
+          name="Father-Paul-$VERSION-Windows-x64-Installation.exe"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main --draft --title "Father Paul $VERSION" --notes 'Father Paul AI Windows x64. Nouvelle infrastructure Cloudflare. Site officiel : https://fatherpaulai.com/'
+          fi
+          for file in "$name" "$name.blockmap" SHA256SUMS.txt windows-release.json; do
+            if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -Fxq "$file"; then
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets|length')" = 4
+          mkdir -p "$RUNNER_TEMP/fp-verify"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --pattern "$name.blockmap" --pattern SHA256SUMS.txt --pattern windows-release.json --dir "$RUNNER_TEMP/fp-verify"
+          cd "$RUNNER_TEMP/fp-verify"
+          printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n' "$INSTALLER_SHA256" "$name" "$BLOCKMAP_SHA256" "$name.blockmap" "$MANIFEST_SHA256" windows-release.json "$SUMS_SHA256" SHA256SUMS.txt | sha256sum --check --strict
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
